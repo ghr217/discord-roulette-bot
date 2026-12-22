@@ -1,44 +1,44 @@
-# Discord Roulette Bot
+# Discord 轮盘 Bot
 
-A Discord.js v14 bot for a consent-based Russian roulette mini-game. It supports duel invitations and multiplayer tables, with a five-minute lobby expiry and a 60-second turn timer. On timeout the bot actually pulls once; an empty chamber passes play to the next member, while a hit ends the game and applies the configured Discord Timeout.
+基于 Discord.js v14 的自愿参与式多人轮盘小游戏 Bot，支持单挑邀请和多人牌桌。牌桌邀请 5 分钟后失效；每个回合有 60 秒倒计时。超时后 Bot 会自动扣动一次扳机：空膛则轮到下一位，中弹才结束游戏并执行配置的 Discord 禁言。
 
-## Commands
+## 指令
 
-On clients using Simplified Chinese, Discord displays localized command names:
+Discord 客户端使用简体中文时，指令会显示为以下中文名称：
 
-- `/轮盘 单挑 对手:@用户` — invite a player. The invitee must accept within five minutes.
-- `/轮盘 多人` — create a multiplayer table (3–8 players).
-- `/轮盘 加入` — join the current table in the channel.
-- `/轮盘 配置 禁言分钟:<1–1440>` — set this server's timeout duration (Manage Server permission required).
+- `/轮盘 单挑 对手:@用户`：邀请一名玩家单挑；对方需在 5 分钟内接受。
+- `/轮盘 多人`：创建多人牌桌，人数为 3–8 人。
+- `/轮盘 加入`：加入当前文字频道中的多人牌桌。
+- `/轮盘 配置 禁言分钟:<1–1440>`：设置本服务器的禁言时长；需要“管理服务器”权限。
 
-The English command names remain available in Discord's command schema for other client locales.
+Discord 会根据客户端语言显示相应的指令名称；英文名称也保留在命令定义中。
 
-## Required bot permissions
+## Bot 所需权限
 
-- View Channels, Send Messages, Embed Links, Use Application Commands
-- Moderate Members (to apply the timeout)
+- 查看频道、发送消息、嵌入链接、使用应用程序指令
+- 管理成员（用于执行禁言）
 
-Keep the bot's role above the roles of members it may time out. If Discord refuses moderation, the bot announces `Bot 缺少权限` and does not retry.
+请将 Bot 的角色放在它需要禁言的成员角色之上。如果 Discord 拒绝执行禁言，Bot 只会提示“Bot 缺少权限”，不会自动重试。
 
-## Run locally
+## 本地运行
 
-Use Node.js 20 or newer:
+需要 Node.js 20 或更高版本：
 
 ```sh
 npm install
 npm start
 ```
 
-Configure these environment variables first:
+启动前请配置以下环境变量：
 
-| Variable | Required | Purpose |
+| 变量 | 是否必需 | 用途 |
 | --- | --- | --- |
-| `DISCORD_TOKEN` | yes | Bot token; keep it secret and never commit it |
-| `DISCORD_CLIENT_ID` | yes | Discord application ID |
-| `DISCORD_GUILD_ID` | no | Register commands to one test server; omit for global registration |
+| `DISCORD_TOKEN` | 是 | Bot Token。请保密，切勿提交到 Git。 |
+| `DISCORD_CLIENT_ID` | 是 | Discord 应用程序 ID。 |
+| `DISCORD_GUILD_ID` | 否 | 指定一个测试服务器以快速注册指令；省略时使用全局注册。 |
 
-## Notes
+## 注意事项
 
-- Lobby state, server settings, and penalty participation state are held in memory and reset when the process restarts.
-- Only one game may be active per text channel; separate channels can host games at the same time.
-- The game is fictional and uses no real-world weapon or dangerous action.
+- 牌桌状态、服务器配置和受罚参与状态保存在内存中；服务重启后会重置。
+- 每个文字频道同时只能进行一局；不同频道可以并行开局。
+- 游戏为虚构娱乐玩法，不涉及现实武器或现实危险行为。
