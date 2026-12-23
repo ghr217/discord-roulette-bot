@@ -12,7 +12,7 @@ import {
   BOMB_MIN_PLAYERS, BOMB_MAX_PLAYERS, BOMB_LOBBY_SECONDS, BOMB_TARGET_SECONDS,
   BOMB_MUTE_MINUTES, BOMB_DEFUSE_FAIL_MUTE_MINUTES, BOMB_WIN_POINTS,
   rollFuseMs, pickInitialHolder, eligiblePassTargets, canDefuse, dangerLevel,
-  resolveDefuse, pickExplosionTarget, buildBombReport,
+  resolveDefuse, pickExplosionTarget, buildBombReport, bombFlavor,
 } from './bomb.js';
 
 const token = process.env.DISCORD_TOKEN;
@@ -252,7 +252,7 @@ async function timeoutMember(guildId, userId, minutes, reason) {
     const member = await guild.members.fetch(userId);
     const me = guild.members.me ?? await guild.members.fetchMe();
     if (member.id === guild.ownerId) return '⚠️ 无法禁言：对方是服务器所有者。';
-    if (member.permissions.has(PermissionFlagsBits.Administrator)) return '⚠️ 无法禁言：对方拥有管理员权限，Bot 无法对其执行禁言。';
+    if (member.permissions.has(PermissionFlagsBits.Administrator)) return '⚠️ 无法禁言：对方是权区。';
     if (!me.permissions.has(PermissionFlagsBits.ModerateMembers)) return '⚠️ 无法禁言：Bot 缺少「超时成员（Moderate Members）」权限。';
     if (me.roles.highest.comparePositionTo(member.roles.highest) <= 0) {
       return `⚠️ 无法禁言：Bot 的最高身份组「${me.roles.highest.name}」（位置 ${me.roles.highest.position}）必须高于对方的最高身份组「${member.roles.highest.name}」（位置 ${member.roles.highest.position}）。请管理员在「服务器设置 → 身份组」中把 Bot 的身份组拖到对方之上。`;
@@ -1070,8 +1070,9 @@ async function handleBombCommand(i) {
     game.messageId = message.id;
     try { await persistGame(game); } catch (error) { unregisterGame(game); throw error; }
     scheduleBombLobby(game);
+    const lobbyFlavor = bombFlavor('lobby', { hostId: game.hostId });
     await postLivePanel(game, {
-      content: `💣 <@${game.hostId}> 捡到了一颗来历不明的炸弹！点击【🙋 加入炸弹局】或使用 \`/传炸弹 加入\` 参与，满 ${BOMB_MAX_PLAYERS} 人立即开始（<t:${Math.floor(expiresAt / 1000)}:R> 前未满 ${BOMB_MAX_PLAYERS} 人则尝试开始）。`,
+      content: `${lobbyFlavor}\n点击【🙋 加入炸弹局】或使用 \`/传炸弹 加入\` 参与，满 ${BOMB_MAX_PLAYERS} 人立即开始（<t:${Math.floor(expiresAt / 1000)}:R> 前未满 ${BOMB_MAX_PLAYERS} 人则尝试开始）。`,
     });
     return;
   }
@@ -1099,8 +1100,9 @@ async function joinBomb(i, game) {
     if (!i.isButton()) await i.editReply('✅ 已加入，满员立即开局！');
     return;
   }
+  const joinFlavor = bombFlavor('join', { userId: i.user.id });
   await postLivePanel(game, {
-    content: `🙋 <@${i.user.id}> 加入了炸弹局（${game.players.length}/${BOMB_MAX_PLAYERS}）。`,
+    content: `${joinFlavor}\n当前人数：${game.players.length}/${BOMB_MAX_PLAYERS}`,
     note: `${i.user.username} 加入了炸弹局！`,
   });
   if (!i.isButton()) await i.editReply(`✅ 已加入炸弹局（${game.players.length}/${BOMB_MAX_PLAYERS}）！`);
@@ -1138,8 +1140,9 @@ async function startBomb(game) {
   await persistGame(game);
   scheduleBombExplosion(game);
   const level = dangerLevel(fuseMs, fuseMs);
+  const startFlavor = bombFlavor('start', { holderId, count: game.players.length });
   await postLivePanel(game, {
-    content: `💣 炸弹局开始！${game.players.length} 名参与者：${game.players.map(p => `<@${p}>`).join('、')}\n炸弹随机落到了 <@${holderId}> 手里！\n危险等级：${level.emoji} ${level.label}\n只有持有者可以点击【💣 传炸弹】或拆弹。`,
+    content: `${startFlavor}\n参与者：${game.players.map(p => `<@${p}>`).join('、')}\n危险等级：${level.emoji} ${level.label}\n只有持有者可以点击【💣 传炸弹】或拆弹。`,
     note: '🎮 炸弹局开始！',
   });
 }
@@ -1422,8 +1425,9 @@ async function handleBombButton(i, action, game) {
         clearTurnTimer(game);
         await persistGame(game);
         scheduleBombTargeting(game);
+        const successFlavor = bombFlavor('defuseAnnounce', { defuserId: b.targeting.defuserId });
         await postLivePanel(game, {
-          content: `🛠️ <@${b.targeting.defuserId}> 拆弹成功！请在 ${BOMB_TARGET_SECONDS} 秒内指定一名其他参与者作为爆炸目标（超时则随机选择）。`,
+          content: `${successFlavor}\n请在 ${BOMB_TARGET_SECONDS} 秒内指定一名其他参与者作为爆炸目标（超时则随机选择）。`,
           note: '🛠️ 拆弹成功！请在限定时间内指定爆炸目标。',
         });
         // 额外把「选择爆炸目标」的下拉菜单直接发给拆弹者，不用再去翻面板找按钮。
@@ -1434,7 +1438,7 @@ async function handleBombButton(i, action, game) {
             .setCustomId(`bomb_target_select|${game.id}`)
             .setPlaceholder('选择要炸的人')
             .addOptions(targets.map(id => ({ label: labels.get(id), value: id, description: '立刻爆炸并被禁言' }))));
-          await i.followUp({ content: `🎯 拆弹成功！请在 ${BOMB_TARGET_SECONDS} 秒内选择爆炸目标（超时随机选择）。`, components: [row], flags: MessageFlags.Ephemeral })
+          await i.followUp({ content: `${successFlavor}\n请在 ${BOMB_TARGET_SECONDS} 秒内选择爆炸目标（超时随机选择）。`, components: [row], flags: MessageFlags.Ephemeral })
             .catch(error => console.error('[bomb] 发送目标选择菜单失败:', error.message));
         } else {
           await finishBomb(game, { kind: 'defuse_success', defuserId: b.targeting.defuserId, targetId: b.targeting.defuserId, mutedId: b.targeting.defuserId, mutedMinutes: BOMB_MUTE_MINUTES });
@@ -1483,7 +1487,8 @@ async function handleBombSelect(i) {
     await i.deferUpdate();
     const defuseUnlocked = canDefuse(b.holdCounts, targetId);
     const level = dangerLevel(bombRemainingMs(game), b.fuseMs);
-    const text = `😋 <@${from}> 想了想，还是觉得好东西应该和 <@${targetId}> 分享。\n\n当前持有者：<@${targetId}>\n已传递：${b.passes} 次\n危险等级：${level.emoji} ${level.label}${defuseUnlocked ? '\n🛠️ 拆弹已解锁（成功率 50%）' : '\n🔒 第一次拿到炸弹，拆弹尚未解锁'}`;
+    const passFlavor = bombFlavor('pass', { from, to: targetId });
+    const text = `${passFlavor}\n\n当前持有者：<@${targetId}>\n已传递：${b.passes} 次\n危险等级：${level.emoji} ${level.label}${defuseUnlocked ? '\n🛠️ 拆弹已解锁（成功率 50%）' : '\n🔒 第一次拿到炸弹，拆弹尚未解锁'}`;
     await postLivePanel(game, { content: text });
     return;
   }
