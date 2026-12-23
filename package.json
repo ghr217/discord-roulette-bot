@@ -3,7 +3,7 @@
   "version": "2.0.0",
   "private": true,
   "type": "module",
-  "scripts": { "start": "node src/index.js", "check": "node --check src/index.js && node --check src/commands.js && node --check src/db.js && node --check src/themes.js && node --check src/rps.js && node --check src/timing.js && node --check src/bomb.js", "test": "node --test test/rps.test.js test/commands.test.js test/timing.test.js test/bomb.test.js" },
+  "scripts": { "start": "node src/index.js", "check": "node --check src/index.js && node --check src/commands.js && node --check src/db.js && node --check src/themes.js && node --check src/rps.js && node --check src/timing.js && node --check src/bomb.js && node --check src/lastWords.js", "test": "node --test test/rps.test.js test/commands.test.js test/timing.test.js test/bomb.test.js test/lastWords.test.js" },
   "dependencies": {
     "discord.js": "^14.16.3",
     "pg": "^8.13.1"

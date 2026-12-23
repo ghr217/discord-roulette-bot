@@ -1,6 +1,7 @@
 import {
   Client, GatewayIntentBits, REST, Routes,
   ActionRowBuilder, ButtonBuilder, ButtonStyle, StringSelectMenuBuilder,
+  ModalBuilder, TextInputBuilder, TextInputStyle,
   EmbedBuilder, PermissionFlagsBits, MessageFlags,
 } from 'discord.js';
 import store from './db.js';
@@ -14,6 +15,7 @@ import {
   rollFuseMs, pickInitialHolder, eligiblePassTargets, canDefuse, dangerLevel,
   resolveDefuse, pickExplosionTarget, buildBombReport, bombFlavor, resolveBombMuteMinutes,
 } from './bomb.js';
+import { LAST_WORDS_SECONDS, LAST_WORDS_MAX_LENGTH, sanitizeLastWords, lastWordsLine } from './lastWords.js';
 
 const token = process.env.DISCORD_TOKEN;
 const clientId = process.env.DISCORD_CLIENT_ID;
@@ -63,6 +65,8 @@ const reminderTimers = new Map();
 const bombLevelTimers = new Map(); // game.id -> [Timer] 危险等级切换时刷新面板
 const finishingBombs = new Set();
 const resolvingBombs = new Set(); // game.id -> 正在处理拆弹等操作
+const lastWordsTimers = new Map(); // game.id -> 遗言阶段超时定时器
+const finalizingLastWords = new Set(); // game.id -> 正在执行遗言后的最终结算
 
 function clearTurnTimer(game) {
   for (const map of [turnTimers, reminderTimers]) {
@@ -273,6 +277,9 @@ function registerGame(game) {
 function unregisterGame(game) {
   clearTurnTimer(game);
   clearTimeout(game.expiry);
+  const lastWordsTimer = lastWordsTimers.get(game.id);
+  if (lastWordsTimer) clearTimeout(lastWordsTimer);
+  lastWordsTimers.delete(game.id);
   if (games.get(game.channelId) === game) games.delete(game.channelId);
   if (gameById.get(game.id) === game) gameById.delete(game.id);
 }
@@ -623,6 +630,136 @@ async function announceTurn(game, intro) {
   return postLivePanel(game, { content: `${intro}\n${turnLine(game)}` });
 }
 
+function lastWordsControls(gameId) {
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId(`lastwords_open|${gameId}`).setLabel('📝 留下遗言').setStyle(ButtonStyle.Primary),
+    new ButtonBuilder().setCustomId(`lastwords_skip|${gameId}`).setLabel('⏭️ 跳过').setStyle(ButtonStyle.Secondary),
+  );
+}
+
+function lastWordsModal(gameId) {
+  return new ModalBuilder()
+    .setCustomId(`lastwords_modal|${gameId}`)
+    .setTitle('留下你的遗言')
+    .addComponents(new ActionRowBuilder().addComponents(
+      new TextInputBuilder()
+        .setCustomId('words')
+        .setLabel('临死前说一句（最多 120 字）')
+        .setStyle(TextInputStyle.Paragraph)
+        .setRequired(true)
+        .setMaxLength(LAST_WORDS_MAX_LENGTH)
+        .setPlaceholder('例：帮我告诉下一位，炸弹其实是甜的。'),
+    ));
+}
+
+async function updateLastWordsPrompt(game, pending, content) {
+  if (!pending.promptMessageId) return;
+  try {
+    const channel = await getChannel(game);
+    const message = await channel.messages.fetch(pending.promptMessageId).catch(() => null);
+    if (message) await message.edit({ content, components: [], allowedMentions: { parse: [] } }).catch(() => {});
+  } catch { /* 提示消息可能已被删除 */ }
+}
+
+// 游戏产生输家后，先锁定对局并开启 30 秒遗言阶段；遗言提交/跳过/超时后再进入最终结算。
+async function beginLastWords(game, { mode, loserId, payload }) {
+  if (game.pendingLastWords || finalizingLastWords.has(game.id)) return false;
+  if (games.get(game.channelId) !== game && gameById.get(game.id) !== game) return false;
+  clearTurnTimer(game);
+  const deadlineAt = Date.now() + LAST_WORDS_SECONDS * 1000;
+  game.pendingLastWords = { mode, loserId, deadlineAt, promptMessageId: null, payload };
+  try {
+    await persistGame(game);
+  } catch (error) {
+    delete game.pendingLastWords;
+    throw error;
+  }
+  const theme = themeOf(await store.getProfile(game.hostId));
+  const waitingEmbed = new EmbedBuilder()
+    .setTitle('💬 等待遗言')
+    .setColor(theme.endColor)
+    .setDescription(`<@${loserId}> 已经出局。\n请在 <t:${Math.floor(deadlineAt / 1000)}:R> 前留下一句遗言；跳过或超时将按没有遗言结算。`);
+  await editGameMessage(game, { embeds: [waitingEmbed], components: [] });
+  try {
+    const channel = await getChannel(game);
+    const prompt = await channel.send({
+      content: `💬 <@${loserId}> 你输了！在禁言前留一句遗言吧（${LAST_WORDS_SECONDS} 秒内点击下方按钮，超时按没有遗言结算）。`,
+      components: [lastWordsControls(game.id)],
+      allowedMentions: { parse: ['users'] },
+    });
+    if (prompt) {
+      game.pendingLastWords.promptMessageId = prompt.id;
+      await persistGame(game).catch(error => console.error('[lastwords] 保存遗言提示消息失败:', error.message));
+    }
+  } catch (error) {
+    console.error('[lastwords] 发送遗言提示失败:', error.message);
+  }
+  const delay = Math.max(0, deadlineAt - Date.now());
+  const timer = setTimeout(() => {
+    finalizeLastWords(game, null, { reason: 'timeout' })
+      .catch(error => console.error('[lastwords] 超时结算失败:', error));
+  }, delay);
+  timer.unref?.();
+  lastWordsTimers.set(game.id, timer);
+  return true;
+}
+
+async function finalizeLastWords(game, lastWords, { reason = 'submitted' } = {}) {
+  if (finalizingLastWords.has(game.id)) return false;
+  const pending = game.pendingLastWords;
+  if (!pending) return false;
+  finalizingLastWords.add(game.id);
+  try {
+    const timer = lastWordsTimers.get(game.id);
+    if (timer) clearTimeout(timer);
+    lastWordsTimers.delete(game.id);
+    const words = lastWords ? sanitizeLastWords(lastWords) : '';
+    if (pending.mode === 'roulette') {
+      await finalizeRouletteLoss(game, { ...pending.payload, lastWords: words || null });
+    } else if (pending.mode === 'rps') {
+      await finalizeRps(game, { ...pending.payload, lastWords: words || null });
+    } else if (pending.mode === 'bomb') {
+      await finalizeBomb(game, { ...pending.payload, lastWords: words || null });
+    }
+    delete game.pendingLastWords;
+    const promptContent = words
+      ? `💬 <@${pending.loserId}> 的遗言已记录。`
+      : reason === 'skipped'
+        ? `⏭️ <@${pending.loserId}> 选择不留下遗言。`
+        : `⌛ <@${pending.loserId}> 的遗言时间已结束。`;
+    await updateLastWordsPrompt(game, pending, promptContent);
+    return true;
+  } finally {
+    finalizingLastWords.delete(game.id);
+  }
+}
+
+async function handleLastWordsButton(i, action, game) {
+  if (!game?.pendingLastWords) return i.reply({ content: '遗言时间已结束，本局已经结算。', flags: MessageFlags.Ephemeral });
+  if (finalizingLastWords.has(game.id)) return i.reply({ content: '本局正在结算，请稍候。', flags: MessageFlags.Ephemeral });
+  if (i.user.id !== game.pendingLastWords.loserId) return i.reply({ content: '只有本局输家可以留遗言。', flags: MessageFlags.Ephemeral });
+  if (action === 'lastwords_open') {
+    await i.showModal(lastWordsModal(game.id));
+    return;
+  }
+  if (action === 'lastwords_skip') {
+    await i.deferUpdate();
+    await finalizeLastWords(game, null, { reason: 'skipped' });
+  }
+}
+
+async function handleLastWordsModal(i) {
+  const game = gameById.get(i.customId.slice('lastwords_modal|'.length));
+  if (!game?.pendingLastWords) return i.reply({ content: '遗言时间已结束，本局已经结算。', flags: MessageFlags.Ephemeral });
+  if (finalizingLastWords.has(game.id)) return i.reply({ content: '本局正在结算，请稍候。', flags: MessageFlags.Ephemeral });
+  if (i.user.id !== game.pendingLastWords.loserId) return i.reply({ content: '只有本局输家可以留遗言。', flags: MessageFlags.Ephemeral });
+  const lastWords = sanitizeLastWords(i.fields.getTextInputValue('words'));
+  if (!lastWords) return i.reply({ content: '遗言不能为空，请重新点击【📝 留下遗言】。', flags: MessageFlags.Ephemeral });
+  await i.deferReply({ flags: MessageFlags.Ephemeral });
+  const finalized = await finalizeLastWords(game, lastWords, { reason: 'submitted' });
+  await i.editReply({ content: finalized ? '✅ 遗言已记录，本局已结算。' : '⏳ 本局正在结算，请稍候。' }).catch(() => {});
+}
+
 async function syncGamesFromStore() {
   const gamesData = await store.listGames();
   for (const data of gamesData) {
@@ -636,6 +773,13 @@ async function syncGamesFromStore() {
         turnGeneration: 0,
         turnDeadline: null,
       };
+      if (game.pendingLastWords) {
+        // 重启时遗言阶段无法继续交互，直接按没有遗言完成结算，确保积分/禁言不丢。
+        registerGame(game);
+        console.log(`[restore] 遗言阶段恢复 ${game.id}，按没有遗言结算。`);
+        await finalizeLastWords(game, null, { reason: 'restart' });
+        continue;
+      }
       if (!message) {
         console.warn(`[restore] 牌桌 ${game.id} 的原始消息不可用，已清理。`);
         await store.deleteGame(game.id);
@@ -785,6 +929,7 @@ client.on('interactionCreate', async i => {
     }
     if (i.isButton()) await handleButton(i);
     else if (i.isStringSelectMenu()) await handleSelect(i);
+    else if (i.isModalSubmit() && i.customId.startsWith('lastwords_modal|')) await handleLastWordsModal(i);
   } catch (error) {
     console.error('[interaction] 处理失败:', error);
     const content = '⚠️ 处理指令时出错，请稍后重试。';
@@ -887,6 +1032,7 @@ async function handleCommand(i) {
         '- 空膛则轮到下一位；中弹出局，本局结束，中弹者按服务器「禁言分钟」配置禁言（默认 5 分钟）。',
         '- 每回合有倒计时（默认 60 秒），最后 10 秒会提醒，超时自动扣动扳机。',
         '- 观众可用【观众竞猜】押注谁会中弹，猜中 +8 积分。',
+        `- 中弹的输家可以在禁言前点击【📝 留下遗言】说一句（${LAST_WORDS_SECONDS} 秒，最多 ${LAST_WORDS_MAX_LENGTH} 字），遗言会出现在战报里。`,
         '',
         '✊ 猜拳是独立指令：使用 `/猜拳 帮助` 查看玩法。',
         '💣 传炸弹是独立指令：使用 `/传炸弹 帮助` 查看玩法。',
@@ -925,6 +1071,7 @@ async function handleCommand(i) {
     const target = i.options.getUser(optionOf(6) ?? 'player');
     const game = games.get(i.channelId);
     if (!game) return i.reply({ content: '当前没有轮盘桌。', flags: MessageFlags.Ephemeral });
+    if (game.pendingLastWords) return i.reply({ content: '本局正在等待遗言结算，请稍候。', flags: MessageFlags.Ephemeral });
     if (game.mode === 'bomb') return i.reply({ content: '传炸弹对局不支持观众竞猜。', flags: MessageFlags.Ephemeral });
     if (game.mode === 'rps') return i.reply({ content: '猜拳对局不支持观众竞猜。', flags: MessageFlags.Ephemeral });
     if (!target || !game.players.includes(target.id)) return i.reply({ content: '请选择本局牌桌上的玩家。', flags: MessageFlags.Ephemeral });
@@ -992,6 +1139,7 @@ function rpsHelpEmbed() {
       '- 三局两胜：先赢 2 轮者获胜；最多 7 轮仍平局则本局作废，不结算积分也不禁言。',
       '- 每轮有倒计时（沿用服务器配置的回合秒数），超时未出拳的一方判负；双方都未出拳则本轮无人得分。',
       `- 输家禁言 ${RPS_PENALTY_MINUTES} 分钟；胜者 +${RPS_WIN_POINTS} 积分，记录胜负与连胜。`,
+      `- 输家在禁言前有 ${LAST_WORDS_SECONDS} 秒可以点击【📝 留下遗言】说一句（最多 ${LAST_WORDS_MAX_LENGTH} 字），遗言会写进战报。`,
       '- 猜拳对局不支持观众竞猜。',
       '',
       `🔗 源码仓库：${REPO_URL}`,
@@ -1050,6 +1198,9 @@ function bombHelpEmbed(config = {}) {
       '',
       '**禁言时长**',
       `- 传炸弹所有禁言统一跟随服务器配置：\`/轮盘 配置 禁言分钟:<1-1440>\`（当前 ${muteMinutes} 分钟）。`,
+      '',
+      '**遗言**',
+      `- 被炸的输家在禁言前有 ${LAST_WORDS_SECONDS} 秒可以点击【📝 留下遗言】说一句（最多 ${LAST_WORDS_MAX_LENGTH} 字），会写进 BOOOOOOOM 战报。`,
       '',
       '**积分**',
       `- 炸弹爆炸后被禁言的人记为负场（不扣积分）；其余幸存者每人 +${BOMB_WIN_POINTS} 积分，并记胜场与连胜。`,
@@ -1169,6 +1320,8 @@ async function handleButton(i) {
   const id = idParts.join('|');
   const game = gameById.get(id);
   if (!game) return i.reply({ content: '这局已经结束或不存在。', flags: MessageFlags.Ephemeral });
+  if (action.startsWith('lastwords_')) return handleLastWordsButton(i, action, game);
+  if (game.pendingLastWords) return i.reply({ content: '本局正在等待遗言结算，请稍候。', flags: MessageFlags.Ephemeral });
   if (action === 'roulette_predict') return showPredictionMenu(i, game);
   if (action === 'roulette_pull') {
     if (!game.started) return i.reply({ content: '本局还没开始。', flags: MessageFlags.Ephemeral });
@@ -1339,6 +1492,13 @@ async function resolveRpsRound(game, { automatic = false, round = game.rps.round
 
 async function finishRps(game, { winnerId, loserId, scores }) {
   if (games.get(game.channelId) !== game && gameById.get(game.id) !== game) return;
+  if (winnerId == null) return finalizeRps(game, { winnerId, loserId, scores });
+  if (game.pendingLastWords || finalizingLastWords.has(game.id)) return;
+  await beginLastWords(game, { mode: 'rps', loserId, payload: { winnerId, loserId, scores } });
+}
+
+async function finalizeRps(game, { winnerId, loserId, scores, lastWords = null }) {
+  if (games.get(game.channelId) !== game && gameById.get(game.id) !== game) return;
   unregisterGame(game);
   const { a, b, sa, sb } = scores;
   const theme = themeOf(await store.getProfile(game.hostId));
@@ -1365,6 +1525,7 @@ async function finishRps(game, { winnerId, loserId, scores }) {
     : [
         `胜者：<@${winnerId}>`,
         `败者：<@${loserId}>`,
+        lastWordsLine(loserId, lastWords),
         '',
         `最终比分：<@${a}> ${sa} : ${sb} <@${b}>`,
         '',
@@ -1485,6 +1646,7 @@ async function handleBombSelect(i) {
   const game = gameById.get(i.customId.slice(i.customId.indexOf('|') + 1));
   if (!game) return i.reply({ content: '这局已经结束或不存在。', flags: MessageFlags.Ephemeral });
   if (game.mode !== 'bomb') return i.reply({ content: '这不是传炸弹对局。', flags: MessageFlags.Ephemeral });
+  if (game.pendingLastWords) return i.reply({ content: '本局正在等待遗言结算，请稍候。', flags: MessageFlags.Ephemeral });
   if (await checkPenalty(i.user.id)) return i.reply({ content: '⛔ 你仍在惩罚期间，不能参加其他娱乐游戏。', flags: MessageFlags.Ephemeral });
   const b = game.bomb;
   const targetId = i.values[0];
@@ -1519,46 +1681,53 @@ async function handleBombSelect(i) {
 
 async function finishBomb(game, { kind, defuserId = null, targetId = null, mutedId }) {
   if (games.get(game.channelId) !== game && gameById.get(game.id) !== game) return;
-  if (finishingBombs.has(game.id)) return;
+  if (finishingBombs.has(game.id) || game.pendingLastWords || finalizingLastWords.has(game.id)) return;
   finishingBombs.add(game.id);
   try {
-    unregisterGame(game);
     const b = game.bomb;
-    const mutedMinutes = resolveBombMuteMinutes(game.config);
-    const finalHolderId = kind === 'defuse_success' ? targetId : b.holderId;
     const durationSeconds = b.startedAt ? (Date.now() - b.startedAt) / 1000 : 0;
-    const winnerIds = game.players.filter(id => id !== mutedId);
-    const delta = await store.recordResult({
-      winnerIds, loserIds: [mutedId], correctPredictors: [],
-      winnerPoints: BOMB_WIN_POINTS, predictionPoints: 0,
-    });
-    const profiles = await store.getProfiles(game.players);
-    const pointsText = winnerIds.length
-      ? `🏅 本局幸存者奖励：${winnerIds.map(id => `<@${id}> +${delta.get(id) ?? BOMB_WIN_POINTS} 分`).join('、')}\n📈 当前积分：${game.players.map(id => `<@${id}> ${profiles.get(id)?.points ?? 0}`).join('｜')}`
-      : '本局没有幸存者，不结算积分。';
-    const timeoutText = await timeoutMember(game.guildId, mutedId, mutedMinutes, kind === 'defuse_fail' ? '传炸弹拆弹失败' : '传炸弹爆炸');
-    const penaltyUntil = Date.now() + mutedMinutes * 60000;
-    await store.setPenalty(mutedId, penaltyUntil);
-    const report = buildBombReport({
-      kind, holderId: b.holderId, defuserId, targetId, passes: b.passes, durationSeconds, finalHolderId, mutedMinutes, pointsText,
-    });
-    const historyEntry = {
-      gameId: game.id, guildId: game.guildId, channelId: game.channelId,
-      mode: 'bomb', variant: 'bomb', players: game.players,
-      winnerId: null, loserId: mutedId, pulls: b.passes, report,
-    };
-    await store.saveHistory(historyEntry);
-    await store.deleteGame(game.id);
-    await store.clearPredictions(game.id);
-    const theme = themeOf(await store.getProfile(game.hostId));
-    const embed = new EmbedBuilder().setTitle('💥 BOOOOOOOM！！').setColor(theme.endColor)
-      .setDescription(report + `\n\n${timeoutText}`);
-    await editGameMessage(game, { embeds: [embed], components: [] });
-    await getChannel(game).then(ch => ch.send({ embeds: [embed], allowedMentions: { parse: ['users'] } })).catch(() => {});
-    console.log(`[bomb] 对局结束 ${game.id} kind=${kind} muted=${mutedId} passes=${b.passes}`);
+    await beginLastWords(game, { mode: 'bomb', loserId: mutedId, payload: { kind, defuserId, targetId, mutedId, durationSeconds } });
   } finally {
     finishingBombs.delete(game.id);
   }
+}
+
+async function finalizeBomb(game, { kind, defuserId = null, targetId = null, mutedId, durationSeconds = null, lastWords = null }) {
+  if (games.get(game.channelId) !== game && gameById.get(game.id) !== game) return;
+  unregisterGame(game);
+  const b = game.bomb;
+  const mutedMinutes = resolveBombMuteMinutes(game.config);
+  const finalHolderId = kind === 'defuse_success' ? targetId : b.holderId;
+  const actualDurationSeconds = durationSeconds ?? (b.startedAt ? (Date.now() - b.startedAt) / 1000 : 0);
+  const winnerIds = game.players.filter(id => id !== mutedId);
+  const delta = await store.recordResult({
+    winnerIds, loserIds: [mutedId], correctPredictors: [],
+    winnerPoints: BOMB_WIN_POINTS, predictionPoints: 0,
+  });
+  const profiles = await store.getProfiles(game.players);
+  const pointsText = winnerIds.length
+    ? `🏅 本局幸存者奖励：${winnerIds.map(id => `<@${id}> +${delta.get(id) ?? BOMB_WIN_POINTS} 分`).join('、')}\n📈 当前积分：${game.players.map(id => `<@${id}> ${profiles.get(id)?.points ?? 0}`).join('｜')}`
+    : '本局没有幸存者，不结算积分。';
+  const timeoutText = await timeoutMember(game.guildId, mutedId, mutedMinutes, kind === 'defuse_fail' ? '传炸弹拆弹失败' : '传炸弹爆炸');
+  const penaltyUntil = Date.now() + mutedMinutes * 60000;
+  await store.setPenalty(mutedId, penaltyUntil);
+  const report = `${buildBombReport({
+    kind, holderId: b.holderId, defuserId, targetId, passes: b.passes, durationSeconds: actualDurationSeconds, finalHolderId, mutedMinutes, pointsText,
+  })}\n\n${lastWordsLine(mutedId, lastWords)}`;
+  const historyEntry = {
+    gameId: game.id, guildId: game.guildId, channelId: game.channelId,
+    mode: 'bomb', variant: 'bomb', players: game.players,
+    winnerId: null, loserId: mutedId, pulls: b.passes, report,
+  };
+  await store.saveHistory(historyEntry);
+  await store.deleteGame(game.id);
+  await store.clearPredictions(game.id);
+  const theme = themeOf(await store.getProfile(game.hostId));
+  const embed = new EmbedBuilder().setTitle('💥 BOOOOOOOM！！').setColor(theme.endColor)
+    .setDescription(report + `\n\n${timeoutText}`);
+  await editGameMessage(game, { embeds: [embed], components: [] });
+  await getChannel(game).then(ch => ch.send({ embeds: [embed], allowedMentions: { parse: ['users'] } })).catch(() => {});
+  console.log(`[bomb] 对局结束 ${game.id} kind=${kind} muted=${mutedId} passes=${b.passes}`);
 }
 
 async function showPredictionMenu(i, game) {
@@ -1595,6 +1764,7 @@ async function handleSelect(i) {
   if (!i.customId.startsWith('roulette_predict_select|')) return;
   const game = gameById.get(i.customId.slice('roulette_predict_select|'.length));
   if (!game) return i.reply({ content: '这局已经结束或不存在。', flags: MessageFlags.Ephemeral });
+  if (game.pendingLastWords) return i.reply({ content: '本局正在等待遗言结算，请稍候。', flags: MessageFlags.Ephemeral });
   const targetId = i.values[0];
   if (!game.players.includes(targetId)) return i.reply({ content: '无效的目标玩家。', flags: MessageFlags.Ephemeral });
   if (targetId === i.user.id) return i.reply({ content: '观众不能竞猜自己，请选择其他玩家。', flags: MessageFlags.Ephemeral });
@@ -1611,6 +1781,7 @@ async function handleSelect(i) {
 
 async function join(i, game) {
   if (!game) return i.reply({ content: '当前没有轮盘桌。', flags: MessageFlags.Ephemeral });
+  if (game.pendingLastWords) return i.reply({ content: '本局正在等待遗言结算，请稍候。', flags: MessageFlags.Ephemeral });
   if (game.mode === 'bomb') return i.reply({ content: '这是传炸弹对局，请使用 `/传炸弹 加入` 或点击炸弹面板上的按钮。', flags: MessageFlags.Ephemeral });
   if (game.mode === 'rps') return i.reply({ content: '这是猜拳对局，请使用 `/猜拳 加入` 或点击牌桌上的按钮。', flags: MessageFlags.Ephemeral });
   if (game.mode === 'duel' && game.open) {
@@ -1638,6 +1809,7 @@ async function join(i, game) {
 
 async function resolveShot(game, playerId, interaction = null, automatic = false) {
   if (games.get(game.channelId) !== game || !game.started || game.players[game.turn] !== playerId) return;
+  if (game.pendingLastWords || finalizingLastWords.has(game.id)) return;
   clearTurnTimer(game);
   const total = capacity(game);
   const remainingBullets = Math.max(1, shots(game) - game.pulls);
@@ -1678,8 +1850,13 @@ async function resolveShot(game, playerId, interaction = null, automatic = false
     return;
   }
 
-  // 爆响：结算并生成赛后战报
+  // 爆响：先进入遗言阶段，提交/跳过后再结算并生成赛后战报
+  await beginLastWords(game, { mode: 'roulette', loserId: playerId, payload: { playerId, automatic, effectText } });
+}
+
+async function finalizeRouletteLoss(game, { playerId, automatic = false, effectText = '', lastWords = null }) {
   const minutes = game.config.timeoutMinutes;
+  const t = themeOf(await store.getProfile(game.hostId));
   const winnerIds = game.players.filter(id => id !== playerId);
   const loserIds = [playerId];
   const correctPredictors = await store.getCorrectPredictors(game.id, playerId);
@@ -1700,6 +1877,7 @@ async function resolveShot(game, playerId, interaction = null, automatic = false
     `开枪次数：${game.pulls}｜弹容量：${capacity(game)}｜爆响数：${shots(game)}`,
     `胜者：${winnerIds.map(id => `<@${id}>（+${delta.get(id) ?? 0} 分）`).join('、')}`,
     `败者：<@${playerId}>（积分不扣减，惩罚至 <t:${Math.floor(penaltyUntil / 1000)}:R>）`,
+    lastWordsLine(playerId, lastWords),
   ];
   if (correctPredictors.length) {
     reportLines.push(`🔮 竞猜命中：${correctPredictors.map(id => `<@${id}>（+${delta.get(id) ?? PREDICTION_POINTS} 分）`).join('、')}`);
