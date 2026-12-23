@@ -95,8 +95,8 @@ function scheduleTurn(game) {
       if (games.get(game.channelId) !== game || !game.started || game.turnGeneration !== generation || game.turnDeadline <= Date.now()) return;
       const playerId = game.players[game.turn];
       if (!playerId) return;
-      getChannel(game)
-        .then(ch => ch.send(`🔔 提醒 <@${playerId}>：还剩约 10 秒自动扣动扳机，请尽快操作！`))
+      // 提醒也发成带【扣动扳机】按钮的最新面板，避免玩家只看到提醒文字却找不到按钮。
+      postLivePanel(game, { content: `🔔 提醒 <@${playerId}>：还剩约 10 秒自动扣动扳机，请尽快操作！` })
         .catch(error => console.error('[reminder] 发送提醒失败:', error.message));
     }, timing.reminderDelayMs);
     reminder.unref?.();
@@ -569,7 +569,7 @@ async function announce(game, content, components = []) {
   }
 }
 
-// 猜拳/传炸弹：把最新发出的消息设为“当前操作面板”。
+// 猜拳/传炸弹/轮盘：把最新发出的消息设为“当前操作面板”。
 // 旧面板只保留内容、去掉按钮；后续定时刷新（红绿灯）会编辑这条最新消息，按钮也始终在最新消息上。
 async function adoptLiveMessage(game, message) {
   const previousId = game.messageId;
@@ -583,12 +583,22 @@ async function adoptLiveMessage(game, message) {
   } catch { /* 旧消息可能已被删除，忽略 */ }
 }
 
-// 发送一条“带按钮的最新面板消息”（猜拳/传炸弹），成为后续刷新的目标。
+// 发送一条“带按钮的最新面板消息”（猜拳/传炸弹/轮盘），成为后续刷新的目标。
 async function postLivePanel(game, { content = '', note = '' } = {}) {
   try {
     const [profiles, predictions] = await Promise.all([store.getProfiles(game.players), store.getPredictions(game.id)]);
-    const embed = game.mode === 'rps' ? renderRps(game, profiles, note) : renderBombLive(game, profiles, note);
-    const components = game.mode === 'rps' ? [game.started ? rpsControls(game) : controls(game)] : [bombControls(game)];
+    let embed;
+    let components;
+    if (game.mode === 'bomb') {
+      embed = renderBombLive(game, profiles, note);
+      components = [bombControls(game)];
+    } else if (game.mode === 'rps') {
+      embed = renderRps(game, profiles, note);
+      components = [game.started ? rpsControls(game) : controls(game)];
+    } else {
+      embed = render(game, profiles, predictions, note);
+      components = [game.started ? pullControls(game) : controls(game)];
+    }
     const payload = { embeds: [embed], components, allowedMentions: { parse: ['users'] } };
     if (content) payload.content = content;
     const channel = await getChannel(game);
@@ -605,11 +615,12 @@ function turnLine(game) {
   const nextId = game.players[game.turn];
   if (!nextId) return '';
   const deadline = game.turnDeadline ? `（<t:${Math.floor(game.turnDeadline / 1000)}:R> 后自动扣动扳机）` : '';
-  return `👉 现在轮到 <@${nextId}>，请点击牌桌上的【扣动扳机】${deadline}。`;
+  return `👉 现在轮到 <@${nextId}>，请点击下方【扣动扳机】${deadline}。`;
 }
 
 async function announceTurn(game, intro) {
-  await announce(game, `${intro}\n${turnLine(game)}`);
+  // 把本轮操作面板直接发成频道最新消息，【扣动扳机】按钮就在当前消息下方。
+  return postLivePanel(game, { content: `${intro}\n${turnLine(game)}` });
 }
 
 async function syncGamesFromStore() {
@@ -1193,7 +1204,6 @@ async function handleButton(i) {
     scheduleTurn(game);
     game.lastInteraction = i;
     await i.deferUpdate();
-    await refresh(game, '牌桌已开始，按回合顺序扣动扳机！');
     await announceTurn(game, `🎮 多人轮盘开始！玩家：${game.players.map(p => `<@${p}>`).join('、')}`);
     return;
   }
@@ -1231,7 +1241,6 @@ async function acceptDuel(i, game) {
     if (!i.isButton()) await i.editReply('✅ 你已应战，猜拳开始！');
     return;
   }
-  await refresh(game, '对方已接受挑战，游戏开始！');
   await announceTurn(game, `🎮 单挑开始！<@${game.hostId}> 与 <@${game.opponentId}> 的对决正式开局。`);
   if (!i.isButton()) await i.editReply('✅ 你已应战，单挑开始！');
 }
@@ -1665,10 +1674,6 @@ async function resolveShot(game, playerId, interaction = null, automatic = false
     await persistGame(game);
     scheduleTurn(game);
     const prefix = `${automatic ? '⏱️ 超时自动扣动扳机：' : ''}${effectText ? `${effectText}\n` : ''}${t.safe}`;
-    const profiles = await store.getProfiles(game.players);
-    const predictions = await store.getPredictions(game.id);
-    const embed = render(game, profiles, predictions, prefix);
-    await editGameMessage(game, { embeds: [embed], components: [pullControls(game)] });
     await announceTurn(game, `${prefix}\n💨 <@${playerId}> 扣动扳机，空膛！还剩 ${Math.max(0, total - game.pulls)} 格（其中爆响 ${Math.max(1, shots(game) - game.pulls)} 格）。`);
     return;
   }
