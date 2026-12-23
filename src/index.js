@@ -1101,24 +1101,29 @@ async function createInviteGame(i, { mode, opponent = null, open = false, varian
   }
   const profiles = await store.getProfiles(game.players);
   const embed = mode === 'rps' ? renderRps(game, profiles) : render(game, profiles);
-  const response = await i.reply({ embeds: [embed], components: [controls(game)], withResponse: true });
+  const expires = `<t:${Math.floor((Date.now() + config.joinSeconds * 1000) / 1000)}:R>`;
+  // 单挑/猜拳挑战只发这一条带头像面板的回复，@ 对手的文字也放在同一条里，不再额外发第二条邀请消息。
+  let inviteContent = '';
+  if (mode === 'rps') {
+    inviteContent = open
+      ? `✊ <@${game.hostId}> 发起了开放猜拳！任何想打的人都可以点击下方【接受猜拳】成为对手，先到先得（${expires} 前有效）。`
+      : `✊ <@${game.hostId}> 向 <@${game.opponentId}> 发起了猜拳挑战！\n<@${game.opponentId}> 请点击下方【接受挑战】开始（${expires} 前有效）。`;
+  } else if (mode === 'duel') {
+    inviteContent = open
+      ? `⚔️ <@${game.hostId}> 发起了开放单挑！任何想打的人都可以点击下方【接受单挑】成为对手，先到先得（${expires} 前有效）。`
+      : `⚔️ <@${game.hostId}> 向 <@${game.opponentId}> 发起了单挑邀请！\n<@${game.opponentId}> 请点击下方【接受挑战】开始游戏（${expires} 前有效）。`;
+  }
+  const response = await i.reply({
+    ...(inviteContent ? { content: inviteContent, allowedMentions: { parse: ['users'] } } : {}),
+    embeds: [embed],
+    components: [controls(game)],
+    withResponse: true,
+  });
   const message = response.resource.message;
   game.messageId = message.id;
   try { await persistGame(game); } catch (error) { unregisterGame(game); throw error; }
   scheduleExpiry(game, message);
-  const expires = `<t:${Math.floor(game.expiresAt / 1000)}:R>`;
-  if (mode === 'rps') {
-    // 把接受/取消按钮放在最新一条消息上，被挑战者不用回翻旧面板。
-    await postLivePanel(game, {
-      content: game.open
-        ? `✊ <@${game.hostId}> 发起了开放猜拳！任何想打的人都可以点击下方【接受猜拳】成为对手，先到先得（${expires} 前有效）。`
-        : `✊ <@${game.hostId}> 向 <@${game.opponentId}> 发起了猜拳挑战！\n<@${game.opponentId}> 请点击下方【接受挑战】开始（${expires} 前有效）。`,
-    });
-  } else if (mode === 'duel') {
-    await announce(game, game.open
-      ? `⚔️ <@${game.hostId}> 发起了开放单挑！任何想打的人都可以点击牌桌上的【接受单挑】成为对手，先到先得（${expires} 前有效）。`
-      : `⚔️ <@${game.hostId}> 向 <@${game.opponentId}> 发起了单挑邀请！\n<@${game.opponentId}> 请点击牌桌上的【接受挑战】开始游戏（${expires} 前有效）。`);
-  } else {
+  if (mode === 'group') {
     await announce(game, `🪑 <@${game.hostId}> 创建了多人牌桌，还差 ${Math.max(0, 3 - game.players.length)} 人才能开始。\n其他玩家请点击【加入桌子】；满 3 人后由发起者点击【开始游戏】。`);
   }
 }
