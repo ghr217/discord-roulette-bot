@@ -15,8 +15,13 @@ export function sanitizeLastWords(raw) {
   return clipped.replace(/@/g, '@\u200b');
 }
 
-/** 战报里的遗言行；跳过、超时或重启恢复时没有内容，显示沉默离场。 */
+/** 遗言弹窗/历史记录里的正文；跳过、超时或重启恢复时没有内容，显示沉默离场。 */
+export function lastWordsText(loserId, lastWords) {
+  if (lastWords) return `<@${loserId}>：「${lastWords}」`;
+  return `<@${loserId}> 选择沉默离场。`;
+}
+
+/** 写入 game_history.report 的遗言行。 */
 export function lastWordsLine(loserId, lastWords) {
-  if (lastWords) return `💬 遗言：<@${loserId}>：「${lastWords}」`;
-  return `💬 遗言：<@${loserId}> 选择沉默离场。`;
+  return `💬 遗言：${lastWordsText(loserId, lastWords)}`;
 }
