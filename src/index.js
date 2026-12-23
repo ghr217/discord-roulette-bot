@@ -10,9 +10,9 @@ import { buildCommands, VARIANTS } from './commands.js';
 import { turnTiming } from './timing.js';
 import {
   BOMB_MIN_PLAYERS, BOMB_MAX_PLAYERS, BOMB_LOBBY_SECONDS, BOMB_TARGET_SECONDS,
-  BOMB_MUTE_MINUTES, BOMB_DEFUSE_FAIL_MUTE_MINUTES, BOMB_WIN_POINTS,
+  BOMB_WIN_POINTS,
   rollFuseMs, pickInitialHolder, eligiblePassTargets, canDefuse, dangerLevel,
-  resolveDefuse, pickExplosionTarget, buildBombReport, bombFlavor,
+  resolveDefuse, pickExplosionTarget, buildBombReport, bombFlavor, resolveBombMuteMinutes,
 } from './bomb.js';
 
 const token = process.env.DISCORD_TOKEN;
@@ -158,7 +158,7 @@ function scheduleBombExplosion(game) {
   const fire = () => {
     if (games.get(game.channelId) !== game || !game.started || game.turnGeneration !== generation) return;
     if (game.bomb.phase !== 'playing') return;
-    finishBomb(game, { kind: 'natural', mutedId: game.bomb.holderId, mutedMinutes: BOMB_MUTE_MINUTES })
+    finishBomb(game, { kind: 'natural', mutedId: game.bomb.holderId })
       .catch(error => console.error('[bomb] 爆炸结算失败:', error));
   };
   if (remaining <= 0) { fire(); return; }
@@ -189,7 +189,7 @@ function scheduleBombTargeting(game) {
     if (games.get(game.channelId) !== game || game.turnGeneration !== generation || game.bomb.phase !== 'targeting') return;
     const defuserId = game.bomb.targeting.defuserId;
     const targetId = pickExplosionTarget(game.players, defuserId);
-    finishBomb(game, { kind: 'defuse_success', defuserId, targetId, mutedId: targetId, mutedMinutes: BOMB_MUTE_MINUTES })
+    finishBomb(game, { kind: 'defuse_success', defuserId, targetId, mutedId: targetId })
       .catch(error => console.error('[bomb] 指定目标超时结算失败:', error));
   }, delay);
   timer.unref?.();
@@ -410,21 +410,22 @@ function bombRemainingMs(game) {
 function renderBomb(game, profiles, note = '') {
   const t = themeOf(profiles.get(game.hostId));
   const b = game.bomb;
+  const muteMinutes = resolveBombMuteMinutes(game.config);
   const lines = [
     `**游戏规则**`,
     '• 本游戏为自愿参加',
     `• 最少 ${BOMB_MIN_PLAYERS} 人，最多 ${BOMB_MAX_PLAYERS} 人`,
     `• 满 ${BOMB_MAX_PLAYERS} 人立即开始`,
-    `• 未满 ${BOMB_MAX_PLAYERS} 人将在 3 分钟后尝试开始`,
+    `• 未满 ${BOMB_MAX_PLAYERS} 人将在 ${BOMB_LOBBY_SECONDS / 60} 分钟后尝试开始`,
     '• 开局后炸弹会随机出现在一名玩家手中',
-    `• 炸弹最多撑 150 秒；爆炸时持有炸弹的人将被 **禁言 ${BOMB_MUTE_MINUTES} 分钟**`,
+    `• 炸弹最多撑 150 秒；爆炸时持有炸弹的人将被 **禁言 ${muteMinutes} 分钟**`,
     '• 面板上的 🟢🟡🔴 是危险等级提示，不会显示准确剩余时间',
     '• 拿到炸弹的人可以把它传给其他参与者',
     '• 但不能把炸弹原路传回上一位持有者',
     '• 本局第一次拿到炸弹时拆弹尚未解锁',
     '• 第二次及以后拿到，永久解锁拆弹（成功率 50%）',
-    `• 拆弹失败会当场爆炸，拆弹者被 **禁言 ${BOMB_DEFUSE_FAIL_MUTE_MINUTES} 分钟**`,
-    `• 拆弹成功可在 ${BOMB_TARGET_SECONDS} 秒内指定其他参与者；目标会立刻爆炸并被 **禁言 ${BOMB_MUTE_MINUTES} 分钟**`,
+    `• 拆弹失败会当场爆炸，拆弹者被 **禁言 ${muteMinutes} 分钟**`,
+    `• 拆弹成功可在 ${BOMB_TARGET_SECONDS} 秒内指定其他参与者；目标会立刻爆炸并被 **禁言 ${muteMinutes} 分钟**`,
     '• 超时未指定则随机选择目标；没有其他有效目标时由拆弹者承担',
     `• 被炸的人不扣积分；其余幸存者每人 **+${BOMB_WIN_POINTS} 积分**`,
     '',
@@ -808,13 +809,13 @@ async function handleCommand(i) {
     if (!Object.keys(patch).length) {
       const current = await store.getGuildConfig(i.guildId);
       return i.reply({
-        content: `当前配置：禁言 ${current.timeoutMinutes} 分钟｜人数上限 ${current.maxPlayers} 人｜回合倒计时 ${current.turnSeconds} 秒。\n请至少填写一个要修改的配置项。`,
+        content: `当前配置：禁言 ${current.timeoutMinutes} 分钟（轮盘/传炸弹）｜人数上限 ${current.maxPlayers} 人｜回合倒计时 ${current.turnSeconds} 秒。\n请至少填写一个要修改的配置项。`,
         flags: MessageFlags.Ephemeral,
       });
     }
     const cfg = await store.saveGuildConfig(i.guildId, patch);
     const parts = [];
-    if (patch.timeoutMinutes) parts.push(`禁言时长 ${cfg.timeoutMinutes} 分钟`);
+    if (patch.timeoutMinutes) parts.push(`禁言时长 ${cfg.timeoutMinutes} 分钟（轮盘/传炸弹）`);
     if (patch.maxPlayers) parts.push(`人数上限 ${cfg.maxPlayers} 人`);
     if (patch.turnSeconds) parts.push(`回合倒计时 ${cfg.turnSeconds} 秒`);
     return i.reply(`✅ 本服务器配置已更新：${parts.join('、')}。`);
@@ -872,7 +873,7 @@ async function handleCommand(i) {
         '',
         '**开始后**',
         '- 牌桌会 @ 当前玩家，只有轮到的玩家能点【扣动扳机】。',
-        '- 空膛则轮到下一位；中弹出局，本局结束，中弹者被禁言（默认 5 分钟）。',
+        '- 空膛则轮到下一位；中弹出局，本局结束，中弹者按服务器「禁言分钟」配置禁言（默认 5 分钟）。',
         '- 每回合有倒计时（默认 60 秒），最后 10 秒会提醒，超时自动扣动扳机。',
         '- 观众可用【观众竞猜】押注谁会中弹，猜中 +8 积分。',
         '',
@@ -1015,25 +1016,29 @@ async function handleRpsCommand(i) {
   }
 }
 
-function bombHelpEmbed() {
+function bombHelpEmbed(config = {}) {
+  const muteMinutes = resolveBombMuteMinutes(config);
   return new EmbedBuilder().setTitle('💣 传炸弹 · 玩法说明').setColor(0x3498db)
     .setDescription([
       '**发起与加入**',
       '- `/传炸弹 发起` 在当前频道创建炸弹局，发起者自动加入。',
       '- 其他人点击面板上的【🙋 加入炸弹局】或执行 `/传炸弹 加入` 加入。',
-      `- 最少 ${BOMB_MIN_PLAYERS} 人，最多 ${BOMB_MAX_PLAYERS} 人；满 ${BOMB_MAX_PLAYERS} 人立即开始，未满则在 3 分钟后尝试开始（不足 ${BOMB_MIN_PLAYERS} 人则失效）。`,
+      `- 最少 ${BOMB_MIN_PLAYERS} 人，最多 ${BOMB_MAX_PLAYERS} 人；满 ${BOMB_MAX_PLAYERS} 人立即开始，未满则在 ${BOMB_LOBBY_SECONDS / 60} 分钟后尝试开始（不足 ${BOMB_MIN_PLAYERS} 人则失效）。`,
       '',
       '**传递**',
       '- 开局后炸弹会随机出现在一名参与者手里，只有当前持有者能操作。',
       '- 点击【💣 传炸弹】在下拉菜单里选一名其他参与者传递；不能原路传回上一位持有者。',
       '- 传递不会重置引信。炸弹最多撑 150 秒，面板上的 🟢🟡🔴 是危险等级提示，不会显示准确剩余时间。',
-      `- 炸弹爆炸时，持有炸弹的人会被禁言 ${BOMB_MUTE_MINUTES} 分钟。`,
+      `- 炸弹爆炸时，持有炸弹的人会被禁言 ${muteMinutes} 分钟。`,
       '',
       '**拆弹**',
       '- 本局第一次拿到炸弹时拆弹尚未解锁；第二次及以后拿到，永久解锁拆弹（成功率 50%）。',
-      `- 拆弹失败会当场爆炸，拆弹者被禁言 ${BOMB_DEFUSE_FAIL_MUTE_MINUTES} 分钟。`,
-      `- 拆弹成功可在 ${BOMB_TARGET_SECONDS} 秒内指定其他参与者，目标会立刻爆炸并被禁言 ${BOMB_MUTE_MINUTES} 分钟。`,
+      `- 拆弹失败会当场爆炸，拆弹者被禁言 ${muteMinutes} 分钟。`,
+      `- 拆弹成功可在 ${BOMB_TARGET_SECONDS} 秒内指定其他参与者，目标会立刻爆炸并被禁言 ${muteMinutes} 分钟。`,
       `- ${BOMB_TARGET_SECONDS} 秒超时未指定则随机选择目标；没有其他有效目标时由拆弹者承担。`,
+      '',
+      '**禁言时长**',
+      `- 传炸弹所有禁言统一跟随服务器配置：\`/轮盘 配置 禁言分钟:<1-1440>\`（当前 ${muteMinutes} 分钟）。`,
       '',
       '**积分**',
       `- 炸弹爆炸后被禁言的人记为负场（不扣积分）；其余幸存者每人 +${BOMB_WIN_POINTS} 积分，并记胜场与连胜。`,
@@ -1048,7 +1053,8 @@ async function handleBombCommand(i) {
   const sub = BOMB_SUBCOMMAND_ALIASES[rawSub] ?? rawSub;
 
   if (sub === 'help') {
-    return i.reply({ embeds: [bombHelpEmbed()], flags: MessageFlags.Ephemeral });
+    const config = await store.getGuildConfig(i.guildId);
+    return i.reply({ embeds: [bombHelpEmbed(config)], flags: MessageFlags.Ephemeral });
   }
   if (await checkPenalty(i.user.id)) return i.reply({ content: '⛔ 你仍在惩罚期间，不能参加娱乐游戏。', flags: MessageFlags.Ephemeral });
 
@@ -1113,7 +1119,7 @@ async function finishBombLobby(game) {
   unregisterGame(game);
   await store.deleteGame(game.id);
   const embed = new EmbedBuilder().setTitle('⌛ 传炸弹已结束').setColor(0x7f8c8d)
-    .setDescription(`3 分钟内人数不足 ${BOMB_MIN_PLAYERS} 人（当前 ${game.players.length} 人），本局自动失效。`)
+    .setDescription(`${BOMB_LOBBY_SECONDS / 60} 分钟内人数不足 ${BOMB_MIN_PLAYERS} 人（当前 ${game.players.length} 人），本局自动失效。`)
     .setFooter({ text: '等待超时' });
   await editGameMessage(game, { embeds: [embed], components: [] });
 }
@@ -1441,10 +1447,10 @@ async function handleBombButton(i, action, game) {
           await i.followUp({ content: `${successFlavor}\n请在 ${BOMB_TARGET_SECONDS} 秒内选择爆炸目标（超时随机选择）。`, components: [row], flags: MessageFlags.Ephemeral })
             .catch(error => console.error('[bomb] 发送目标选择菜单失败:', error.message));
         } else {
-          await finishBomb(game, { kind: 'defuse_success', defuserId: b.targeting.defuserId, targetId: b.targeting.defuserId, mutedId: b.targeting.defuserId, mutedMinutes: BOMB_MUTE_MINUTES });
+          await finishBomb(game, { kind: 'defuse_success', defuserId: b.targeting.defuserId, targetId: b.targeting.defuserId, mutedId: b.targeting.defuserId });
         }
       } else {
-        await finishBomb(game, { kind: 'defuse_fail', defuserId: b.holderId, mutedId: b.holderId, mutedMinutes: BOMB_DEFUSE_FAIL_MUTE_MINUTES });
+        await finishBomb(game, { kind: 'defuse_fail', defuserId: b.holderId, mutedId: b.holderId });
       }
     } finally {
       resolvingBombs.delete(game.id);
@@ -1497,18 +1503,19 @@ async function handleBombSelect(i) {
     if (i.user.id !== b.targeting.defuserId) return i.reply({ content: '只有拆弹者可以指定目标。', flags: MessageFlags.Ephemeral });
     if (targetId === b.targeting.defuserId || !game.players.includes(targetId)) return i.reply({ content: '无效的目标，不能选择自己。', flags: MessageFlags.Ephemeral });
     await i.deferUpdate();
-    await finishBomb(game, { kind: 'defuse_success', defuserId: b.targeting.defuserId, targetId, mutedId: targetId, mutedMinutes: BOMB_MUTE_MINUTES });
+    await finishBomb(game, { kind: 'defuse_success', defuserId: b.targeting.defuserId, targetId, mutedId: targetId });
     return;
   }
 }
 
-async function finishBomb(game, { kind, defuserId = null, targetId = null, mutedId, mutedMinutes }) {
+async function finishBomb(game, { kind, defuserId = null, targetId = null, mutedId }) {
   if (games.get(game.channelId) !== game && gameById.get(game.id) !== game) return;
   if (finishingBombs.has(game.id)) return;
   finishingBombs.add(game.id);
   try {
     unregisterGame(game);
     const b = game.bomb;
+    const mutedMinutes = resolveBombMuteMinutes(game.config);
     const finalHolderId = kind === 'defuse_success' ? targetId : b.holderId;
     const durationSeconds = b.startedAt ? (Date.now() - b.startedAt) / 1000 : 0;
     const winnerIds = game.players.filter(id => id !== mutedId);

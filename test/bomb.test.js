@@ -4,10 +4,22 @@ import {
   rollFuseMs, pickInitialHolder, eligiblePassTargets, canDefuse, dangerLevel,
   resolveDefuse, pickExplosionTarget, formatDuration, buildBombReport,
   bombFlavor, BOMB_FLAVORS,
+  resolveBombMuteMinutes, BOMB_LOBBY_SECONDS, BOMB_MUTE_MINUTES,
   BOMB_MIN_FUSE_SECONDS, BOMB_MAX_FUSE_SECONDS, BOMB_WIN_POINTS,
 } from '../src/bomb.js';
 
 const P = ['a', 'b', 'c'];
+
+test('传炸弹大厅等待 2 分钟，禁言分钟跟随服务器配置', () => {
+  assert.equal(BOMB_LOBBY_SECONDS, 120);
+  assert.equal(BOMB_MUTE_MINUTES, 2);
+  assert.equal(resolveBombMuteMinutes({ timeoutMinutes: 2 }), 2);
+  assert.equal(resolveBombMuteMinutes({ timeoutMinutes: 7 }), 7);
+  assert.equal(resolveBombMuteMinutes({ timeoutMinutes: '3' }), 3);
+  assert.equal(resolveBombMuteMinutes({}), 2);
+  assert.equal(resolveBombMuteMinutes({ timeoutMinutes: 0 }), 2);
+  assert.equal(resolveBombMuteMinutes({ timeoutMinutes: 9999 }), 1440);
+});
 
 test('隐藏引信在 90–150 秒之间', () => {
   assert.equal(rollFuseMs(() => 0), BOMB_MIN_FUSE_SECONDS * 1000);

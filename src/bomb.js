@@ -1,14 +1,20 @@
 // 传炸弹：纯规则逻辑（不依赖 discord.js），方便单元测试。
 export const BOMB_MIN_PLAYERS = 3;
 export const BOMB_MAX_PLAYERS = 8;
-export const BOMB_LOBBY_SECONDS = 180;
+export const BOMB_LOBBY_SECONDS = 120;
 export const BOMB_MIN_FUSE_SECONDS = 90;
 export const BOMB_MAX_FUSE_SECONDS = 150;
 export const BOMB_DEFUSE_CHANCE = 0.5;
 export const BOMB_TARGET_SECONDS = 30;
-export const BOMB_MUTE_MINUTES = 5;
-export const BOMB_DEFUSE_FAIL_MUTE_MINUTES = 10;
+export const BOMB_MUTE_MINUTES = 2; // 服务器未配置「禁言分钟」时的兜底值
 export const BOMB_WIN_POINTS = 10;
+
+/** 传炸弹的所有禁言统一跟随服务器的「禁言分钟」配置（1–1440），无效时用兜底值。 */
+export function resolveBombMuteMinutes(config) {
+  const value = Number(config?.timeoutMinutes);
+  if (!Number.isFinite(value) || value < 1) return BOMB_MUTE_MINUTES;
+  return Math.min(1440, Math.floor(value));
+}
 
 // 传炸弹的趣味文案池：{name} 占位符最终替换为 @ 提及或数字。
 export const BOMB_FLAVORS = {
